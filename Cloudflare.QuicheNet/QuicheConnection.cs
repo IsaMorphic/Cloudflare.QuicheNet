@@ -132,6 +132,20 @@ public class QuicheConnection : IDisposable
         }
     }
 
+    public bool IsDraining
+    {
+        get
+        {
+            unsafe
+            {
+                lock (this)
+                {
+                    return NativePtr is null || NativePtr->IsDraining();
+                }
+            }
+        }
+    }
+
     public long MaxDatagramSize
     {
         get
@@ -198,55 +212,14 @@ public class QuicheConnection : IDisposable
         }
     }
 
-    private class SendScheduleInfo
-    {
-        private readonly byte[] sendBuffer;
-        private int sendCount;
-
-        public ReadOnlySpan<byte> SendBufferData => sendBuffer.AsSpan(0, sendCount);
-
-        public SendScheduleInfo()
-        {
-            sendBuffer = new byte[QuicheLibrary.MAX_DATAGRAM_LEN];
-        }
-
-        public void Update(ReadOnlySpan<byte> newBufferData) 
-        {
-            lock (this)
-            {
-                newBufferData.CopyTo(sendBuffer);
-                sendCount = newBufferData.Length;
-            }
-        }
-    }
-
-    private void SendPacket(object? state)
-    {
-        SendScheduleInfo info = (SendScheduleInfo)state!;
-        lock (info)
-        {
-            int bytesSent = 0;
-            while (bytesSent < info.SendBufferData.Length)
-            {
-                bytesSent += socket.SendTo(
-                    info.SendBufferData[bytesSent..], 
-                    remoteEndPoint
-                    );
-            }
-        }
-    }
-
     private async Task SendAsync(CancellationToken cancellationToken)
     {
         byte[] packetBuf = new byte[QuicheLibrary.MAX_DATAGRAM_LEN];
 
-        SendScheduleInfo info = new SendScheduleInfo();
-        using Timer timer = new Timer(SendPacket, info, Timeout.Infinite, Timeout.Infinite);
-
         while (!cancellationToken.IsCancellationRequested)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (IsClosed)
+            if (IsClosed || IsDraining)
             {
                 throw new QuicheException(QuicheError.QUICHE_ERR_DONE, "Connection was closed.");
             }
@@ -270,17 +243,18 @@ public class QuicheConnection : IDisposable
                 }
 
                 QuicheException.ThrowIfError((QuicheError)resultOrError);
-                info.Update(packetBuf.AsSpan(0, (int)resultOrError));
 
-                timer.Change(
-                    TimeSpan.FromTicks(sendInfo.at.tv_nsec.Value / 100),
-                    Timeout.InfiniteTimeSpan
-                    );
+                if (resultOrError > 0)
+                {
+                    await socket.SendToAsync(
+                        packetBuf.AsMemory(0, (int)resultOrError),
+                        SocketFlags.None, remoteEndPoint, cancellationToken);
+                }
             }
             catch (QuicheException ex)
             when (ex.ErrorCode == QuicheError.QUICHE_ERR_DONE)
             {
-                if (IsClosed) { throw; }
+                if (IsClosed || IsDraining) { throw; }
                 await Task.Delay(75, cancellationToken);
                 continue;
             }
@@ -304,7 +278,7 @@ public class QuicheConnection : IDisposable
         while (!cancellationToken.IsCancellationRequested)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (IsClosed)
+            if (IsClosed || IsDraining)
             {
                 throw new QuicheException(QuicheError.QUICHE_ERR_DONE, "Connection was closed.");
             }
@@ -345,7 +319,7 @@ public class QuicheConnection : IDisposable
         while (!cancellationToken.IsCancellationRequested)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (IsClosed)
+            if (IsClosed || IsDraining)
             {
                 throw new QuicheException(QuicheError.QUICHE_ERR_DONE, "Connection was closed.");
             }
@@ -425,7 +399,7 @@ public class QuicheConnection : IDisposable
             catch (QuicheException ex)
             when (ex.ErrorCode == QuicheError.QUICHE_ERR_DONE)
             {
-                if (IsClosed) { throw; }
+                if (IsClosed || IsDraining) { throw; }
                 await Task.Delay(75, cancellationToken);
                 continue;
             }
@@ -448,7 +422,7 @@ public class QuicheConnection : IDisposable
         while (!cancellationToken.IsCancellationRequested)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (IsClosed)
+            if (IsClosed || IsDraining)
             {
                 throw new QuicheException(QuicheError.QUICHE_ERR_DONE, "Connection was closed.");
             }
@@ -473,12 +447,12 @@ public class QuicheConnection : IDisposable
                 }
 
                 ReadOnlyMemory<byte> nextPacket;
-                if (!recvQueue.TryDequeue(out nextPacket) && !IsClosed)
+                if (!recvQueue.TryDequeue(out nextPacket) && !IsClosed && !IsDraining)
                 {
                     await Task.Delay(75, cancellationToken);
                     continue;
                 }
-                else if (IsClosed)
+                else if (IsClosed || IsDraining)
                 {
                     throw new QuicheException(QuicheError.QUICHE_ERR_DONE, "Connection was closed.");
                 }
@@ -539,7 +513,7 @@ public class QuicheConnection : IDisposable
         while (!cancellationToken.IsCancellationRequested)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (IsClosed)
+            if (IsClosed || IsDraining)
             {
                 throw new QuicheException(QuicheError.QUICHE_ERR_DONE, "Connection was closed.");
             }
@@ -582,7 +556,7 @@ public class QuicheConnection : IDisposable
         while (!cancellationToken.IsCancellationRequested)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (IsClosed)
+            if (IsClosed || IsDraining)
             {
                 throw new QuicheException(QuicheError.QUICHE_ERR_DONE, "Connection was closed.");
             }
@@ -649,7 +623,7 @@ public class QuicheConnection : IDisposable
             catch (QuicheException ex)
                 when (ex.ErrorCode == QuicheError.QUICHE_ERR_DONE)
             {
-                if (IsClosed) { throw; }
+                if (IsClosed || IsDraining) { throw; }
                 await Task.Delay(75, cancellationToken);
                 continue;
             }
@@ -783,7 +757,7 @@ public class QuicheConnection : IDisposable
 
     public async Task WaitForShutdownAsync(CancellationToken cancellationToken = default)
     {
-        while (!cancellationToken.IsCancellationRequested && !IsClosed)
+        while (!cancellationToken.IsCancellationRequested && !IsClosed && !IsDraining)
         {
             cancellationToken.ThrowIfCancellationRequested();
             await Task.Delay(75, cancellationToken);
@@ -825,10 +799,50 @@ public class QuicheConnection : IDisposable
                             int errorResult = NativePtr->Close(true, 0x00, reasonPtr, (size_t)reasonBuf.Length);
                             QuicheException.ThrowIfError((QuicheError)errorResult, "Failed to close connection!");
                         }
+
+                        try
+                        {
+                            byte[] closePacket = new byte[QuicheLibrary.MAX_DATAGRAM_LEN];
+                            for (int i = 0; i < 64; i++)
+                            {
+                                long packetLen;
+                                quiche_send_info closeInfo = default;
+                                fixed (byte* packetPtr = closePacket)
+                                {
+                                    packetLen = (long)NativePtr->Send(
+                                        packetPtr, (nuint)closePacket.Length,
+                                        (quiche_send_info*)Unsafe.AsPointer(ref closeInfo)
+                                        );
+                                }
+
+                                if (packetLen <= 0)
+                                {
+                                    break;
+                                }
+
+                                int bytesSent = 0;
+                                while (bytesSent < packetLen)
+                                {
+                                    bytesSent += socket.SendTo(
+                                        closePacket, bytesSent, (int)packetLen - bytesSent,
+                                        SocketFlags.None, remoteEndPoint
+                                        );
+                                }
+                            }
+                        }
+                        catch (SocketException)
+                        { }
+                        catch (ObjectDisposedException)
+                        { }
                     }
                 }
 
-                Task.WaitAll(recvTask, sendTask, recvStreamTask, sendStreamTask);
+                cts.Cancel();
+                List<Task> tasks = [recvTask, sendTask, recvStreamTask, sendStreamTask];
+                if (listenTask is not null) { tasks.Add(listenTask); }
+                if (recvDgramTask is not null) { tasks.Add(recvDgramTask); }
+                if (sendDgramTask is not null) { tasks.Add(sendDgramTask); }
+                Task.WaitAll(tasks.ToArray());
             }
             catch (AggregateException ex)
             when (ex.InnerExceptions.All(x => x is
