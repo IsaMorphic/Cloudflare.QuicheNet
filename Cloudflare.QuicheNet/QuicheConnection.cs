@@ -106,6 +106,8 @@ public class QuicheConnection : IDisposable
     private readonly Socket socket;
     private readonly EndPoint remoteEndPoint;
 
+    private static readonly byte[] SendFinBuffer = new byte[1];
+
     internal readonly ConcurrentDictionary<ulong, byte[]> sendQueue;
     internal readonly ConcurrentQueue<ReadOnlyMemory<byte>> recvQueue;
 
@@ -347,7 +349,59 @@ public class QuicheConnection : IDisposable
                     }
                 }
 
-                if (stream is null || (!isConnectionEstablished && !isInEarlyData))
+                if (stream is null)
+                {
+                    if (isConnectionEstablished || isInEarlyData)
+                    {
+                        QuicheStream? finStream = null;
+                        ulong finStreamId = 0;
+                        foreach (var pair in streamMap)
+                        {
+                            if (pair.Value.IsFinPending)
+                            {
+                                finStream = pair.Value;
+                                finStreamId = pair.Key;
+                                break;
+                            }
+                        }
+
+                        // Dispose flushes buffered data before publishing the FIN request.
+                        // Re-checking sendQueue after observing the request ensures that
+                        // data queued by a concurrent Dispose is never sent after the FIN.
+                        if (finStream is not null && !sendQueue.ContainsKey(finStreamId))
+                        {
+                            long finResult, finErrorCode;
+                            unsafe
+                            {
+                                lock (this)
+                                {
+                                    fixed (byte* bufPtr = SendFinBuffer)
+                                    {
+                                        finErrorCode = (long)QuicheError.QUICHE_ERR_NONE;
+                                        finResult = (long)NativePtr->StreamSend(finStreamId,
+                                            bufPtr, 0, true,
+                                            (ulong*)Unsafe.AsPointer(ref finErrorCode)
+                                            );
+                                    }
+                                }
+                            }
+
+                            QuicheException.ThrowIfError((QuicheError)finResult);
+                            finStream.MarkFinSent();
+                            continue;
+                        }
+                    }
+
+                    foreach (var str in streamMap.Values)
+                    {
+                        str.Flush();
+                    }
+
+                    await Task.Delay(75, cancellationToken);
+                    continue;
+                }
+
+                if (!isConnectionEstablished && !isInEarlyData)
                 {
                     foreach (var str in streamMap.Values)
                     {
@@ -379,7 +433,7 @@ public class QuicheConnection : IDisposable
                                 errorCode = (long)QuicheError.QUICHE_ERR_NONE;
                                 resultOrError = (long)NativePtr->StreamSend(streamId,
                                     bufPtr + bytesSent, (nuint)(streamBuf.Length - bytesSent),
-                                    bytesSent == streamBuf.Length && stream.IsShuttingDown,
+                                    false,
                                     (ulong*)Unsafe.AsPointer(ref errorCode)
                                     );
                             }
@@ -389,10 +443,13 @@ public class QuicheConnection : IDisposable
                     hasNotSentAllBytes = new(() => (bytesSent += resultOrError) < streamBuf.Length);
                 } while (resultOrError >= 0 && hasNotSentAllBytes.Value);
 
-                sendQueue.AddOrUpdate(streamId,
-                    key => streamBuf[(int)bytesSent..],
-                    (key, buf) => [.. buf, .. streamBuf[(int)bytesSent..]]
-                    );
+                if (bytesSent < streamBuf.Length)
+                {
+                    sendQueue.AddOrUpdate(streamId,
+                        key => streamBuf[(int)bytesSent..],
+                        (key, buf) => [.. buf, .. streamBuf[(int)bytesSent..]]
+                        );
+                }
 
                 QuicheException.ThrowIfError((QuicheError)resultOrError);
             }
@@ -617,6 +674,13 @@ public class QuicheConnection : IDisposable
                     else
                     {
                         QuicheException.ThrowIfError((QuicheError)recvCount);
+
+                        if (streamFinished)
+                        {
+                            await stream.ReceiveDataAsync(
+                                ReadOnlyMemory<byte>.Empty, true, cancellationToken
+                                );
+                        }
                     }
                 }
             }

@@ -23,11 +23,16 @@ namespace Cloudflare.QuicheNet
 
         private readonly ulong streamId;
 
-        private bool disposedValue;
+        private int disposedValue;
+        private int receiveFinished;
+        private int sendFinPending;
+        private int sendFinSent;
 
         public override bool CanRead => recvPipe is not null;
 
         public override bool CanWrite => sendPipe is not null;
+
+        public bool IsReceiveFinished => Volatile.Read(ref receiveFinished) != 0;
 
         public override bool CanSeek => false;
 
@@ -39,7 +44,10 @@ namespace Cloudflare.QuicheNet
 
         public override long Length => throw new NotSupportedException("This stream cannot have its length set or changed.");
 
-        internal bool IsShuttingDown => disposedValue;
+        internal bool IsFinPending =>
+            Volatile.Read(ref sendFinPending) != 0 && Volatile.Read(ref sendFinSent) == 0;
+
+        internal void MarkFinSent() => Volatile.Write(ref sendFinSent, 1);
 
         internal QuicheStream(QuicheConnection conn, ulong streamId)
         {
@@ -76,6 +84,7 @@ namespace Cloudflare.QuicheNet
                 if (finished)
                 {
                     await recvPipe.Writer.CompleteAsync();
+                    Volatile.Write(ref receiveFinished, 1);
                 }
             }
         }
@@ -84,10 +93,14 @@ namespace Cloudflare.QuicheNet
         {
             while (sendPipe is not null && sendPipe.Reader.TryRead(out ReadResult result))
             {
-                conn.sendQueue.AddOrUpdate(streamId,
-                    key => result.Buffer.ToArray(),
-                    (key, buf) => [.. buf, .. result.Buffer.ToArray()]
-                    );
+                if (!result.Buffer.IsEmpty)
+                {
+                    byte[] buffer = result.Buffer.ToArray();
+                    conn.sendQueue.AddOrUpdate(streamId,
+                        key => buffer,
+                        (key, buf) => [.. buf, .. buffer]
+                        );
+                }
                 sendPipe.Reader.AdvanceTo(result.Buffer.End);
                 if (result.IsCompleted) break;
             }
@@ -148,10 +161,8 @@ namespace Cloudflare.QuicheNet
 
         protected override void Dispose(bool disposing)
         {
-            if (!disposedValue)
+            if (Interlocked.Exchange(ref disposedValue, 1) == 0)
             {
-                disposedValue = true;
-
                 if (disposing)
                 {
                     if (recvPipe is not null)
@@ -162,9 +173,9 @@ namespace Cloudflare.QuicheNet
                     if (sendPipe is not null)
                     {
                         sendPipe.Writer.Complete();
+                        Flush();
+                        Volatile.Write(ref sendFinPending, 1);
                     }
-
-                    Flush();
                 }
             }
 
