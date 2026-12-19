@@ -106,8 +106,14 @@ public class QuicheConnection : IDisposable
     private readonly Socket socket;
     private readonly EndPoint remoteEndPoint;
 
-    internal readonly ConcurrentDictionary<ulong, byte[]> sendQueue;
-    internal readonly ConcurrentQueue<ReadOnlyMemory<byte>> recvQueue;
+    private readonly ConcurrentQueue<ReadOnlyMemory<byte>> recvQueue;
+
+    private long nextBidiStreamIdx, nextUniStreamIdx;
+
+    // Completed and replaced whenever there may be something new to do. Loops
+    // must take the task before checking for work, or they could miss a change.
+    private volatile TaskCompletionSource stateChanged =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private readonly byte[] connectionId;
     internal ReadOnlySpan<byte> ConnectionId => connectionId;
@@ -174,7 +180,6 @@ public class QuicheConnection : IDisposable
         this.connectionId = new byte[QuicheLibrary.MAX_CONN_ID_LEN];
         connectionId.CopyTo(this.connectionId);
 
-        sendQueue = new();
         recvQueue = new();
 
         streamMap = new();
@@ -186,7 +191,8 @@ public class QuicheConnection : IDisposable
             dgramRecvChannel = Channel.CreateBounded<byte[]>(config.DatagramOptions.ReceiveQueueLength);
         }
 
-        establishedTcs = new();
+        // Otherwise, the caller of ConnectAsync would run inside of the receive loop.
+        establishedTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         cts = new();
 
@@ -208,19 +214,62 @@ public class QuicheConnection : IDisposable
         }
         else
         {
-            recvQueue.Enqueue(initialData);
+            EnqueuePacket(initialData);
+        }
+    }
+
+    internal void NotifyStateChanged() =>
+        Interlocked.Exchange(ref stateChanged, new(TaskCreationOptions.RunContinuationsAsynchronously))
+            .TrySetResult();
+
+    internal void EnqueuePacket(ReadOnlyMemory<byte> packet)
+    {
+        recvQueue.Enqueue(packet);
+        NotifyStateChanged();
+    }
+
+    // These pass pointers to locals, which async methods may keep on the heap.
+
+    internal unsafe long StreamSend(ulong streamId, ReadOnlySpan<byte> data, bool fin)
+    {
+        lock (this)
+        {
+            ulong errorCode = 0;
+            fixed (byte* bufPtr = data)
+            {
+                return (long)NativePtr->StreamSend(streamId, bufPtr, (nuint)data.Length, fin, &errorCode);
+            }
+        }
+    }
+
+    private unsafe long StreamRecv(ulong streamId, Span<byte> buffer, out bool finished)
+    {
+        lock (this)
+        {
+            bool fin = false;
+            ulong errorCode = 0;
+            long recvCount;
+            fixed (byte* bufPtr = buffer)
+            {
+                recvCount = (long)NativePtr->StreamRecv(streamId, bufPtr, (nuint)buffer.Length, &fin, &errorCode);
+            }
+            finished = fin;
+            return recvCount;
         }
     }
 
     private async Task SendAsync(CancellationToken cancellationToken)
     {
         byte[] packetBuf = new byte[QuicheLibrary.MAX_DATAGRAM_LEN];
+        bool hasSent = false;
 
         while (!cancellationToken.IsCancellationRequested)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            Task signal = stateChanged.Task;
             if (IsClosed || IsDraining)
             {
+                NotifyStateChanged();
                 throw new QuicheException(QuicheError.QUICHE_ERR_DONE, "Connection was closed.");
             }
 
@@ -249,13 +298,20 @@ public class QuicheConnection : IDisposable
                     await socket.SendToAsync(
                         packetBuf.AsMemory(0, (int)resultOrError),
                         SocketFlags.None, remoteEndPoint, cancellationToken);
+                    hasSent = true;
                 }
             }
             catch (QuicheException ex)
             when (ex.ErrorCode == QuicheError.QUICHE_ERR_DONE)
             {
                 if (IsClosed || IsDraining) { throw; }
-                await Task.Delay(75, cancellationToken);
+                if (hasSent)
+                {
+                    // Sending may have changed the timeout and freed space in the DATAGRAM queue.
+                    hasSent = false;
+                    NotifyStateChanged();
+                }
+                await signal.WaitAsync(cancellationToken);
                 continue;
             }
             catch (QuicheException ex)
@@ -275,6 +331,7 @@ public class QuicheConnection : IDisposable
     {
         byte[] dgramBuf;
         bool waitFlag = false;
+        Task signal = stateChanged.Task;
         while (!cancellationToken.IsCancellationRequested)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -285,13 +342,14 @@ public class QuicheConnection : IDisposable
 
             if (waitFlag)
             {
-                await Task.Delay(75, cancellationToken);
+                await signal.WaitAsync(cancellationToken);
             }
             else
             {
                 dgramBuf = await dgramSendChannel!.Reader.ReadAsync(cancellationToken);
             }
 
+            signal = stateChanged.Task;
             unsafe
             {
                 lock (this)
@@ -311,108 +369,47 @@ public class QuicheConnection : IDisposable
                     }
                 }
             }
+
+            if (!waitFlag)
+            {
+                NotifyStateChanged();
+            }
         }
     }
 
     private async Task SendStreamAsync(CancellationToken cancellationToken)
     {
-        while (!cancellationToken.IsCancellationRequested)
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (IsClosed || IsDraining)
+            while (true)
             {
-                throw new QuicheException(QuicheError.QUICHE_ERR_DONE, "Connection was closed.");
-            }
-
-            ulong streamId;
-            QuicheStream? stream;
-            ulong? streamIdOrNull = sendQueue
-                .OrderByDescending(x => x.Value.Length)
-                .Select(x => x.Key)
-                .Cast<ulong?>()
-                .FirstOrDefault();
-            streamId = streamIdOrNull ?? 0UL;
-            stream = streamIdOrNull.HasValue ?
-                GetStream(streamId) : null;
-
-            try
-            {
-                bool isConnectionEstablished, isInEarlyData;
-                unsafe
+                cancellationToken.ThrowIfCancellationRequested();
+                Task signal = stateChanged.Task;
+                if (IsClosed || IsDraining)
                 {
-                    lock (this)
+                    throw new QuicheException(QuicheError.QUICHE_ERR_DONE, "Connection was closed.");
+                }
+
+                bool hasSent = false;
+                if (CanUseStreams)
+                {
+                    foreach (var (streamId, stream) in streamMap)
                     {
-                        isConnectionEstablished = NativePtr->IsEstablished();
-                        isInEarlyData = NativePtr->IsInEarlyData();
+                        hasSent |= stream.TrySend();
+                        RemoveIfFinished(streamId, stream);
                     }
                 }
 
-                if (stream is null || (!isConnectionEstablished && !isInEarlyData))
+                if (hasSent)
                 {
-                    foreach (var str in streamMap.Values)
-                    {
-                        str.Flush();
-                    }
-
-                    await Task.Delay(75, cancellationToken);
-                    continue;
+                    NotifyStateChanged();
                 }
-
-                if (!sendQueue.TryRemove(streamId, out byte[]? streamBuf) || streamBuf.Length == 0)
-                {
-                    stream.Flush();
-
-                    await Task.Delay(75, cancellationToken);
-                    continue;
-                }
-
-                long resultOrError, errorCode, bytesSent = 0;
-                Lazy<bool> hasNotSentAllBytes;
-                do
-                {
-                    unsafe
-                    {
-                        lock (this)
-                        {
-                            fixed (byte* bufPtr = streamBuf)
-                            {
-                                errorCode = (long)QuicheError.QUICHE_ERR_NONE;
-                                resultOrError = (long)NativePtr->StreamSend(streamId,
-                                    bufPtr + bytesSent, (nuint)(streamBuf.Length - bytesSent),
-                                    bytesSent == streamBuf.Length && stream.IsShuttingDown,
-                                    (ulong*)Unsafe.AsPointer(ref errorCode)
-                                    );
-                            }
-                        }
-                    }
-
-                    hasNotSentAllBytes = new(() => (bytesSent += resultOrError) < streamBuf.Length);
-                } while (resultOrError >= 0 && hasNotSentAllBytes.Value);
-
-                sendQueue.AddOrUpdate(streamId,
-                    key => streamBuf[(int)bytesSent..],
-                    (key, buf) => [.. buf, .. streamBuf[(int)bytesSent..]]
-                    );
-
-                QuicheException.ThrowIfError((QuicheError)resultOrError);
+                await signal.WaitAsync(cancellationToken);
             }
-            catch (QuicheException ex)
-            when (ex.ErrorCode == QuicheError.QUICHE_ERR_DONE)
-            {
-                if (IsClosed || IsDraining) { throw; }
-                await Task.Delay(75, cancellationToken);
-                continue;
-            }
-            catch (QuicheException ex)
-            {
-                establishedTcs.TrySetException(ex);
-                throw;
-            }
-            catch (OperationCanceledException)
-            {
-                establishedTcs.TrySetCanceled(cancellationToken);
-                throw;
-            }
+        }
+        finally
+        {
+            AbortStreams(isReceiving: false);
         }
     }
 
@@ -422,23 +419,30 @@ public class QuicheConnection : IDisposable
         while (!cancellationToken.IsCancellationRequested)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (IsClosed || IsDraining)
-            {
-                throw new QuicheException(QuicheError.QUICHE_ERR_DONE, "Connection was closed.");
-            }
 
             try
             {
-                bool isConnEstablished, isInEarlyData;
+                Task signal = stateChanged.Task;
+                bool isConnEstablished, hasTimedOut;
+                ulong timeoutNs;
                 unsafe
                 {
                     lock (this)
                     {
-                        NativePtr->OnTimeout();
+                        hasTimedOut = NativePtr->TimeoutAsNanos() == 0;
+                        if (hasTimedOut)
+                        {
+                            NativePtr->OnTimeout();
+                        }
 
                         isConnEstablished = NativePtr->IsEstablished();
-                        isInEarlyData = NativePtr->IsInEarlyData();
+                        timeoutNs = NativePtr->TimeoutAsNanos();
                     }
+                }
+
+                if (hasTimedOut)
+                {
+                    NotifyStateChanged();
                 }
 
                 if (isConnEstablished)
@@ -449,7 +453,12 @@ public class QuicheConnection : IDisposable
                 ReadOnlyMemory<byte> nextPacket;
                 if (!recvQueue.TryDequeue(out nextPacket) && !IsClosed && !IsDraining)
                 {
-                    await Task.Delay(75, cancellationToken);
+                    // Rounded up, so that the timeout has expired by then.
+                    TimeSpan timeout = timeoutNs == ulong.MaxValue ? Timeout.InfiniteTimeSpan :
+                        TimeSpan.FromMilliseconds(Math.Min(timeoutNs / 1_000_000 + 1, int.MaxValue));
+                    await signal.WaitAsync(timeout, cancellationToken)
+                        .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                    cancellationToken.ThrowIfCancellationRequested();
                     continue;
                 }
                 else if (IsClosed || IsDraining)
@@ -492,6 +501,7 @@ public class QuicheConnection : IDisposable
                     }
                 }
 
+                NotifyStateChanged();
                 QuicheException.ThrowIfError((QuicheError)resultOrError);
             }
             catch (QuicheException ex)
@@ -513,6 +523,7 @@ public class QuicheConnection : IDisposable
         while (!cancellationToken.IsCancellationRequested)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            Task signal = stateChanged.Task;
             if (IsClosed || IsDraining)
             {
                 throw new QuicheException(QuicheError.QUICHE_ERR_DONE, "Connection was closed.");
@@ -541,7 +552,7 @@ public class QuicheConnection : IDisposable
 
             if (dgramBuf is null)
             {
-                await Task.Delay(75, cancellationToken);
+                await signal.WaitAsync(cancellationToken);
             }
             else
             {
@@ -553,89 +564,107 @@ public class QuicheConnection : IDisposable
     private async Task ReceiveStreamAsync(CancellationToken cancellationToken)
     {
         byte[] streamBuf = new byte[QuicheLibrary.MAX_BUFFER_LEN];
-        while (!cancellationToken.IsCancellationRequested)
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (IsClosed || IsDraining)
+            while (true)
             {
-                throw new QuicheException(QuicheError.QUICHE_ERR_DONE, "Connection was closed.");
-            }
+                cancellationToken.ThrowIfCancellationRequested();
+                Task signal = stateChanged.Task;
 
-            long streamIdOrNone;
-            bool isConnEstablished, isInEarlyData;
-            unsafe
-            {
-                lock (this)
+                // Checked first, so that data received before the close is still delivered.
+                bool isClosed = IsClosed || IsDraining;
+
+                long streamIdOrNone = -1;
+                if (CanUseStreams)
                 {
-                    streamIdOrNone = NativePtr->StreamReadableNext();
-
-                    isConnEstablished = NativePtr->IsEstablished();
-                    isInEarlyData = NativePtr->IsInEarlyData();
-                }
-            }
-
-            ulong streamId;
-            QuicheStream stream;
-            if (streamIdOrNone >= 0 && (isConnEstablished || isInEarlyData))
-            {
-                streamId = (ulong)streamIdOrNone;
-                stream = GetStream(streamId);
-            }
-            else
-            {
-                await Task.Delay(75, cancellationToken);
-                continue;
-            }
-
-            try
-            {
-                bool streamFinished = false;
-                long recvCount = long.MaxValue;
-                while (!streamFinished && recvCount > 0)
-                {
-                    long errorCode;
                     unsafe
                     {
                         lock (this)
                         {
-                            fixed (byte* bufPtr = streamBuf)
-                            {
-                                errorCode = (long)QuicheError.QUICHE_ERR_NONE;
-                                recvCount = (long)NativePtr->StreamRecv(streamId, bufPtr, (nuint)streamBuf.Length,
-                                    (bool*)Unsafe.AsPointer(ref streamFinished), (ulong*)Unsafe.AsPointer(ref errorCode));
-                            }
+                            streamIdOrNone = NativePtr->StreamReadableNext();
                         }
                     }
+                }
 
-                    if (recvCount > 0)
+                if (streamIdOrNone < 0)
+                {
+                    if (isClosed)
                     {
+                        throw new QuicheException(QuicheError.QUICHE_ERR_DONE, "Connection was closed.");
+                    }
+                    await signal.WaitAsync(cancellationToken);
+                    continue;
+                }
+
+                ulong streamId = (ulong)streamIdOrNone;
+                QuicheStream stream = GetStream(streamId);
+
+                long recvCount;
+                bool streamFinished;
+                do
+                {
+                    recvCount = StreamRecv(streamId, streamBuf, out streamFinished);
+                    if (recvCount >= 0)
+                    {
+                        // Reading may have to raise the flow control limits of the peer.
+                        NotifyStateChanged();
                         await stream.ReceiveDataAsync(
                             streamBuf.AsMemory(0, (int)recvCount),
-                            streamFinished, cancellationToken
+                            streamFinished, isClosed || IsClosed || IsDraining, cancellationToken
                             );
                     }
-                    else
+                    else if ((QuicheError)recvCount != QuicheError.QUICHE_ERR_DONE)
                     {
-                        QuicheException.ThrowIfError((QuicheError)recvCount);
+                        stream.CompleteReceive(new QuicheException(
+                            (QuicheError)recvCount, "Failed to receive stream data."));
                     }
+                } while (recvCount > 0 && !streamFinished);
+
+                RemoveIfFinished(streamId, stream);
+            }
+        }
+        finally
+        {
+            AbortStreams(isReceiving: true);
+        }
+    }
+
+    private bool CanUseStreams
+    {
+        get
+        {
+            unsafe
+            {
+                lock (this)
+                {
+                    return NativePtr->IsEstablished() || NativePtr->IsInEarlyData();
                 }
             }
-            catch (QuicheException ex)
-                when (ex.ErrorCode == QuicheError.QUICHE_ERR_DONE)
+        }
+    }
+
+    private void RemoveIfFinished(ulong streamId, QuicheStream stream)
+    {
+        if (stream.IsFinished)
+        {
+            streamMap.TryRemove(streamId, out _);
+        }
+    }
+
+    // Keeps pending reads and writes from waiting forever on a closed connection.
+    private void AbortStreams(bool isReceiving)
+    {
+        QuicheException error = new(QuicheError.QUICHE_ERR_DONE, "Connection was closed.");
+        foreach (QuicheStream stream in streamMap.Values)
+        {
+            stream.AbortSend(error);
+            if (isReceiving)
             {
-                if (IsClosed || IsDraining) { throw; }
-                await Task.Delay(75, cancellationToken);
-                continue;
+                stream.CompleteReceive(error);
             }
-            catch (QuicheException ex)
+            else
             {
-                establishedTcs.TrySetException(ex);
-                throw;
-            }
-            catch (OperationCanceledException)
-            {
-                establishedTcs.TrySetCanceled(cancellationToken);
-                throw;
+                stream.CancelPendingReceive();
             }
         }
     }
@@ -649,7 +678,7 @@ public class QuicheConnection : IDisposable
             byte[] packetBuf = new byte[QuicheLibrary.MAX_DATAGRAM_LEN];
             SocketReceiveFromResult result = await socket.ReceiveFromAsync(
                 packetBuf, remoteEndPoint, cancellationToken);
-            recvQueue.Enqueue(packetBuf.AsMemory(0, result.ReceivedBytes));
+            EnqueuePacket(packetBuf.AsMemory(0, result.ReceivedBytes));
         }
     }
 
@@ -664,34 +693,22 @@ public class QuicheConnection : IDisposable
             return stream;
         });
 
-    private bool IsStreamFinished(ulong streamId)
-    {
-        unsafe
-        {
-            lock (this)
-            {
-                return NativePtr->StreamFinished(streamId);
-            }
-        }
-    }
-
     public async Task<QuicheStream> CreateOutboundStreamAsync(Direction direction, CancellationToken cancellationToken = default)
     {
-        ulong streamId, streamIdx = 0;
-        do
+        cancellationToken.ThrowIfCancellationRequested();
+
+        long streamIdx = direction == Direction.Bidirectional ?
+            Interlocked.Increment(ref nextBidiStreamIdx) :
+            Interlocked.Increment(ref nextUniStreamIdx);
+        ulong streamId = ((ulong)(streamIdx - 1) << 2) | (ulong)direction | Convert.ToUInt64(IsServer);
+
+        // Checked last, as a closed connection no longer completes new streams.
+        QuicheStream stream = GetStream(streamId);
+        if (IsClosed || IsDraining)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            streamId = (streamIdx++ << 2) | (ulong)direction | Convert.ToUInt64(IsServer);
-            if (streamMap.ContainsKey(streamId))
-            {
-                await Task.Delay(75);
-            }
-            else
-            {
-                break;
-            }
-        } while (!cancellationToken.IsCancellationRequested);
-        return GetStream(streamId);
+            throw new QuicheException(QuicheError.QUICHE_ERR_DONE, "Connection was closed.");
+        }
+        return stream;
     }
 
     public async Task<QuicheStream> AcceptInboundStreamAsync(CancellationToken cancellationToken = default)
@@ -757,10 +774,11 @@ public class QuicheConnection : IDisposable
 
     public async Task WaitForShutdownAsync(CancellationToken cancellationToken = default)
     {
-        while (!cancellationToken.IsCancellationRequested && !IsClosed && !IsDraining)
+        Task signal = stateChanged.Task;
+        while (!IsClosed && !IsDraining)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            await Task.Delay(75, cancellationToken);
+            await signal.WaitAsync(cancellationToken);
+            signal = stateChanged.Task;
         }
     }
 
@@ -782,11 +800,6 @@ public class QuicheConnection : IDisposable
 
         if (disposing)
         {
-            foreach (var (_, stream) in streamMap)
-            {
-                stream.Dispose();
-            }
-
             try
             {
                 unsafe
@@ -797,7 +810,12 @@ public class QuicheConnection : IDisposable
                         fixed (byte* reasonPtr = reasonBuf)
                         {
                             int errorResult = NativePtr->Close(true, 0x00, reasonPtr, (size_t)reasonBuf.Length);
-                            QuicheException.ThrowIfError((QuicheError)errorResult, "Failed to close connection!");
+
+                            // Already closed by the peer. The loops below must still be waited for.
+                            if ((QuicheError)errorResult != QuicheError.QUICHE_ERR_DONE)
+                            {
+                                QuicheException.ThrowIfError((QuicheError)errorResult, "Failed to close connection!");
+                            }
                         }
 
                         try
@@ -859,8 +877,12 @@ public class QuicheConnection : IDisposable
                 cts.Dispose();
 
                 recvQueue.Clear();
-                sendQueue.Clear();
 
+                // After the close, or their FIN could mark unfinished data as complete.
+                foreach (var (_, stream) in streamMap)
+                {
+                    stream.Dispose();
+                }
                 streamMap.Clear();
                 streamChannel.Writer.Complete();
 
@@ -880,6 +902,8 @@ public class QuicheConnection : IDisposable
                 }
             }
         }
+
+        NotifyStateChanged();
     }
 
     ~QuicheConnection()

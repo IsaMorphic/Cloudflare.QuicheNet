@@ -30,12 +30,12 @@ public class QuicheListener : IDisposable
             cancellationToken.ThrowIfCancellationRequested();
 
             SocketReceiveFromResult recvResult = await socket.ReceiveFromAsync(recvBuffer, new IPEndPoint(IPAddress.None, 0), cancellationToken);
-            ReadOnlyMemory<byte> receivedBytes = ((byte[])recvBuffer.Clone())
-                    .AsMemory(0, recvResult.ReceivedBytes);
+            ReadOnlyMemory<byte> receivedBytes = recvBuffer
+                    .AsSpan(0, recvResult.ReceivedBytes).ToArray();
 
             if (connMap.TryGetValue(recvResult.RemoteEndPoint, out QuicheConnection? connection))
             {
-                connection.recvQueue.Enqueue(receivedBytes);
+                connection.EnqueuePacket(receivedBytes);
             }
             else
             {
