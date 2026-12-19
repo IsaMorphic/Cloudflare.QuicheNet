@@ -111,7 +111,13 @@ public class QuicheConfig : IDisposable
     {
         set
         {
-            ccAlgorithm = value;
+            // quiche takes a Rust enum here, so an unknown value is undefined behavior.
+            ccAlgorithm = (int)value switch
+            {
+                0 or 1 or 4 => value,
+                2 or 3 => QuicheCcAlgorithm.QUICHE_CC_BBR2_GCONGESTION,
+                _ => throw new ArgumentOutOfRangeException(nameof(value)),
+            };
             unsafe
             {
                 NativePtr->SetCcAlgorithm((size_t)(int)ccAlgorithm);
