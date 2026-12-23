@@ -1,0 +1,50 @@
+name: .NET
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      RUNTIME_ID: |-
+        ${{ case(
+          matrix.os == 'ubuntu-latest', 'linux-x64',
+          matrix.os == 'windows-latest', 'win-x64',
+          matrix.os == 'macos-latest', 'osx-arm64',
+          'unknown'
+        ) }}
+      PACKAGE_ID_OS: |-
+        ${{ case(
+          matrix.os == 'ubuntu-latest', 'Linux',
+          matrix.os == 'windows-latest', 'Win32',
+          matrix.os == 'macos-latest', 'macOS',
+          'unknown'
+        ) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: quiche-bindgen
+      - name: Build native assets
+        run: dotnet build Cloudflare.QuicheNet.NativeAssets.${{ env.PACKAGE_ID_OS }} --framework net10.0 --runtime ${{ env.RUNTIME_ID }}
+      - name: Run tests
+        run: >
+          dotnet test Cloudflare.QuicheNet.Tests
+          --framework net10.0 --runtime ${{ env.RUNTIME_ID }}
+          -p:TargetFrameworks=net10.0 -c Release
+          --logger "console;verbosity=normal"
