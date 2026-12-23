@@ -52,10 +52,18 @@
 		</PackageReference>
 	</ItemGroup>
 
+	<PropertyGroup>
+		<!-- Host builds (developer machines, test CI) compile linux-x64 natively with plain cargo;
+		     NuGet release builds override this to cargo cross (see nuget.yml) so published binaries
+		     keep cargo-zigbuild's older glibc baseline. Other targets always require cargo-zigbuild. -->
+		<CargoBuildCommand Condition="'$(RuntimeIdentifier)' == 'linux-x64'">cargo build</CargoBuildCommand>
+		<CargoBuildCommand Condition="'$(RuntimeIdentifier)' != 'linux-x64'">cargo zigbuild</CargoBuildCommand>
+	</PropertyGroup>
+
 	<Target Condition="'$(RuntimeIdentifier)' != ''" Name="rustc" BeforeTargets="PreBuildEvent">
 		<Exec WorkingDirectory="../quiche-bindgen" Command="rustup target add $(RustTargetTriple)" />
 		
-		<Exec WorkingDirectory="../quiche-bindgen" Command="cargo zigbuild --target $(RustTargetTriple) --profile release" />
+		<Exec WorkingDirectory="../quiche-bindgen" Command="$(CargoBuildCommand) --target $(RustTargetTriple) --profile release" />
 
 		<Copy SourceFiles="@(RustTargetOutput)" DestinationFolder="runtimes/$(RuntimeIdentifier)/native" />
 	</Target>
