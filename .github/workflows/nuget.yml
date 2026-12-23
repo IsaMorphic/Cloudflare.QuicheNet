@@ -48,9 +48,9 @@ jobs:
       - name: Restore workloads
         run: dotnet workload restore
       - name: Build for x64
-        run: dotnet build Cloudflare.QuicheNet.NativeAssets.${{ env.PACKAGE_ID_OS }} --framework net10.0 --runtime ${{ env.RUNTIME_ID_OS }}-x64
+        run: dotnet build Cloudflare.QuicheNet.NativeAssets.${{ env.PACKAGE_ID_OS }} --framework net10.0 --runtime ${{ env.RUNTIME_ID_OS }}-x64 -p:CargoBuildCommand="cargo zigbuild"
       - name: Build for ARM64
-        run: dotnet build Cloudflare.QuicheNet.NativeAssets.${{ env.PACKAGE_ID_OS }} --framework net10.0 --runtime ${{ env.RUNTIME_ID_OS }}-arm64
+        run: dotnet build Cloudflare.QuicheNet.NativeAssets.${{ env.PACKAGE_ID_OS }} --framework net10.0 --runtime ${{ env.RUNTIME_ID_OS }}-arm64 -p:CargoBuildCommand="cargo zigbuild"
       - name: Create NuGet package (native)
         run: dotnet pack Cloudflare.QuicheNet.NativeAssets.${{ env.PACKAGE_ID_OS }} --output build/
       - name: Create NuGet package (managed)
@@ -63,6 +63,11 @@ jobs:
           user: ${{ secrets.NUGET_USERNAME }}
       - name: Publish to NuGet
         run: dotnet nuget push --api-key ${{ steps.login.outputs.NUGET_API_KEY }} --source https://api.nuget.org/v3/index.json build/**/*.nupkg --skip-duplicate
+      - name: Create new release
+        if: matrix.os == 'windows-latest'
+        uses: ncipollo/release-action@v1
+        with:
+          generateReleaseNotes: true
   publish-mobile:
     strategy:
       matrix:
@@ -126,8 +131,3 @@ jobs:
           user: ${{ secrets.NUGET_USERNAME }}
       - name: Publish to NuGet
         run: dotnet nuget push --api-key ${{ steps.login.outputs.NUGET_API_KEY }} --source https://api.nuget.org/v3/index.json build/**/*.nupkg --skip-duplicate    
-      - name: Create new release
-        uses: ncipollo/release-action@v1
-        with:
-          artifacts: build/**/*.nupkg
-          generateReleaseNotes: true
