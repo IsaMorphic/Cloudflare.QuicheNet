@@ -1,6 +1,6 @@
 # Quiche.NET
 
-[![NuGet](https://github.com/IsaMorphic/Cloudflare.QuicheNet/actions/workflows/nuget.yml/badge.svg)](https://github.com/IsaMorphic/Cloudflare.QuicheNet/actions/workflows/nuget.yml) [![NuGet version](https://img.shields.io/nuget/v/Cloudflare.QuicheNet?label=NuGet%20version)](https://www.nuget.org/packages/Cloudflare.QuicheNet)
+[![.NET](https://github.com/IsaMorphic/Cloudflare.QuicheNet/actions/workflows/dotnet.yml/badge.svg)](https://github.com/IsaMorphic/Cloudflare.QuicheNet/actions/workflows/dotnet.yml) [![NuGet](https://github.com/IsaMorphic/Cloudflare.QuicheNet/actions/workflows/nuget.yml/badge.svg)](https://github.com/IsaMorphic/Cloudflare.QuicheNet/actions/workflows/nuget.yml) [![NuGet version](https://img.shields.io/nuget/v/Cloudflare.QuicheNet?label=NuGet%20version)](https://www.nuget.org/packages/Cloudflare.QuicheNet)
 
 A delicious C# wrapper for [Cloudflare's quiche](https://github.com/cloudflare/quiche) library. 
 
