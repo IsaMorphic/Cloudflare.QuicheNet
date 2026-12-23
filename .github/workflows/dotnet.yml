@@ -40,6 +40,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: quiche-bindgen
+      - name: Restore workloads
+        run: dotnet workload restore
       - name: Build native assets
         run: dotnet build Cloudflare.QuicheNet.NativeAssets.${{ env.PACKAGE_ID_OS }} --framework net10.0 --runtime ${{ env.RUNTIME_ID }}
       - name: Run tests
